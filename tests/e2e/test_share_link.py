@@ -67,12 +67,18 @@ def test_in_page_hashchange_restores_share(live_server, page):
     # No shared search has run yet (default country field, summary empty of cards).
     assert page.query_selector("#summary .card") is None
 
-    # Instrument: count how many times the auto-run search is kicked off so we can
-    # prove the hashchange restore fires once and does not loop.
+    # Instrument: count how many times the auto-run search is kicked off so we
+    # can prove the hashchange restore fires once and does not loop. The restore
+    # calls runSearch() directly (NOT a #run click — a disabled #run mid-stream
+    # would silently swallow the click), so wrap the global function itself.
+    # NB: wrapped in an arrow body — a bare statement string whose final
+    # expression is a function would itself be invoked by page.evaluate.
     page.evaluate(
-        "window.__runClicks = 0;"
-        "document.getElementById('run')"
-        ".addEventListener('click', () => { window.__runClicks++; });"
+        "() => {"
+        " window.__runCalls = 0;"
+        " const __orig = window.runSearch;"
+        " window.runSearch = function (...a) { window.__runCalls++; return __orig.apply(this, a); };"
+        "}"
     )
 
     # 2. Navigate IN-PAGE to a #s= share hash (same document, no reload).
@@ -104,7 +110,7 @@ def test_in_page_hashchange_restores_share(live_server, page):
     #    restore-driven auto-run ran exactly once.
     page.wait_for_selector("#copyLink:not([disabled])")
     page.wait_for_timeout(500)
-    assert page.evaluate("window.__runClicks") == 1
+    assert page.evaluate("window.__runCalls") == 1
 
 
 def test_share_date_validator_is_timezone_safe(browser, live_server):

@@ -65,6 +65,9 @@ Expand a country into its top destination cities (via the local model).
 { "cities": [ { "city": "Beijing", "iata": "PEK" }, { "city": "Shanghai", "iata": "PVG" } ] }
 ```
 
+400 on a missing/empty `country`, a non-object body, a non-string `country`, or
+a non-numeric `n`; 502 when the model errors.
+
 ---
 
 ### `POST /api/resolve`
@@ -72,6 +75,10 @@ Expand a country into its top destination cities (via the local model).
 Resolve a city name to an airport code.
 
 **Body** `{ "city": "Toronto" }` → **Response** `{ "iata": "YYZ" }`
+
+400 on a non-object body or a non-string `city`. A transient model failure
+returns `{ "iata": "" }` and is **not** cached — the next request for the same
+city retries the model (only successful resolutions are cached).
 
 ---
 
@@ -181,7 +188,7 @@ Cells with no API result have `"cheapest_cad": null, "source": "no-data"` (and
 
 | Status | Condition |
 |--------|-----------|
-| 400    | `origin`, `destinations`, or dates are missing/empty/malformed (`{"error": "origin, destinations and dates required"}`) |
+| 400    | `origin`, `destinations`, or dates are missing/empty/malformed (`{"error": "origin, destinations and dates required"}`). Malformed covers wrong types too: a non-object JSON body (`null`, `[]`, a bare string), a non-string `origin`, `destinations` entries that aren't objects with a string `iata`, non-list `dep_dates`/`ret_dates`/`child_ages`, or non-numeric `adults`/`families`/`nonstop_threshold` — all 400, never 500 |
 
 ---
 
@@ -222,7 +229,11 @@ The `dest_index` field maps each cell back to the correct city in `meta.results`
 
 | Status | Condition |
 |--------|-----------|
-| 400 | Same validation as `/api/search`: missing/empty `origin`, `destinations`, or dates |
+| 400 | Same validation as `/api/search` (including the malformed-type cases), checked **before** streaming starts — a malformed body never dies mid-stream |
+
+**Client disconnect:** closing the connection mid-stream cancels every
+not-yet-started cell server-side (already-running provider calls finish within
+their own timeouts) — an abandoned stream does not keep burning provider quota.
 
 ---
 
