@@ -340,3 +340,52 @@ def test_streamed_best_matches_run_search_on_ties(client, monkeypatch):
     assert pvg_best["chosen_cad"] == 700
     assert pvg_best["dep"] == "2026-12-12"
     assert pvg_best["ret"] == "2027-01-05"
+
+
+# ---------------------------------------------------------------------------
+# Client-disconnect cancellation (codereview fix): closing the stream early
+# must cancel every not-yet-started cell so an abandoned stream stops burning
+# provider quota. Before the fix the pool's shutdown(wait=True) ran ALL queued
+# cells to completion after the client had gone.
+# ---------------------------------------------------------------------------
+
+def test_stream_close_cancels_pending_cells(monkeypatch):
+    import threading
+
+    started = []
+    release = threading.Event()
+
+    def slow_fare(*a, **k):
+        started.append(1)
+        release.wait(timeout=10)
+        return {"cheapest_cad": 100, "stops": 0, "nonstop_cad": None,
+                "source": "t", "book": None}
+
+    monkeypatch.setattr(appmod, "get_fare", slow_fare)
+    monkeypatch.setattr(appmod, "SEARCH_CONCURRENCY", 1)  # 1 worker, rest queued
+
+    payload = {
+        "origin": "YYZ",
+        "destinations": [{"city": "Shanghai", "iata": "PVG"}],
+        "dep_dates": [f"2026-12-{d:02d}" for d in range(10, 20)],  # 10 cells
+        "ret_dates": ["2027-01-04"],
+    }
+
+    with appmod.app.test_request_context("/api/search/stream", method="POST",
+                                         json=payload):
+        resp = appmod.api_search_stream()
+        gen = resp.response
+        # meta is yielded before any cell completes, so this returns while the
+        # single worker is still blocked inside the first get_fare call.
+        first = next(gen)
+        assert '"type": "meta"' in first
+        # Unblock the in-flight worker shortly AFTER close() has cancelled the
+        # queued futures (close blocks in the pool's shutdown until the
+        # in-flight call finishes).
+        threading.Timer(0.3, release.set).start()
+        gen.close()  # simulates the client disconnecting mid-stream
+
+    release.set()
+    # Only the cell(s) already in flight at disconnect ran; the queued 9+ were
+    # cancelled. Without the fix all 10 run and this is exactly 10.
+    assert len(started) <= 1

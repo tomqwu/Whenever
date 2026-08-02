@@ -52,14 +52,35 @@ def _fmt_layover_dur(minutes):
     return f"{h}h{m:02d}m"
 
 
+# Leading characters that make a spreadsheet treat a CSV field as a formula
+# (CWE-1236). city/iata come from the client request and airlines/book from
+# provider responses, so any of them could start a =HYPERLINK(...)-style
+# payload that executes when the export is opened in Excel/Sheets.
+_CSV_FORMULA_CHARS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(v):
+    """Neutralize spreadsheet formula injection in one CSV field.
+
+    Prefixes a single quote when the field starts with a formula trigger, the
+    standard neutralization (Excel/Sheets then render it as text). Real fields
+    are unaffected: prices/stops are non-negative numbers, dates start with a
+    digit, and no legitimate city/airline/URL starts with a trigger character.
+    """
+    s = "" if v is None else str(v)
+    if s.startswith(_CSV_FORMULA_CHARS):
+        return "'" + s
+    return s
+
+
 def _cell_to_row(city, iata, cell):
     """Convert a grid cell dict to a CSV row list. None values become ''."""
     def _s(v):
-        return "" if v is None else str(v)
+        return _csv_safe(v)
 
     return [
-        city,
-        iata,
+        _csv_safe(city),
+        _csv_safe(iata),
         _s(cell.get("dep")),
         _s(cell.get("ret")),
         _s(cell.get("cheapest_cad")),
@@ -71,8 +92,8 @@ def _cell_to_row(city, iata, cell):
         _s(cell.get("chosen_cad")),
         _s(cell.get("chosen_stops")),
         _s(cell.get("chosen_duration_min")),
-        _fmt_airlines(cell.get("airlines")),
-        _fmt_layovers(cell.get("layovers")),
+        _csv_safe(_fmt_airlines(cell.get("airlines"))),
+        _csv_safe(_fmt_layovers(cell.get("layovers"))),
         _s(cell.get("source")),
         _s(cell.get("book")),
     ]
@@ -205,10 +226,13 @@ def render_pdf(result: dict) -> bytes:
             # ([] when the nonstop line was selected).
             lay_label = _fmt_layovers(best.get("chosen_layovers"))
             lay_label = f", via {lay_label}" if lay_label else ""
+            # `is not None`, not truthiness: a legitimate 0 price must render as
+            # a best fare, not be misreported as "no priceable options" (the
+            # matrix cells below gate on `cheap is None` — keep the two aligned).
             summary = (
                 f"  Best: CA${best_price:,} {best_chosen} ({stops_label}{dur_label}){air_label}{lay_label}, "
                 f"dep {best_dep} ret {best_ret}"
-            ) if best_price else "  Best: no priceable options"
+            ) if best_price is not None else "  Best: no priceable options"
         else:
             summary = "  Best: no priceable options"
 
@@ -249,12 +273,14 @@ def render_pdf(result: dict) -> bytes:
             pdf.cell(col_w, row_h, _pdf_safe(rd), border=1, fill=True)
         pdf.ln()
 
-        # Data rows
+        # Data rows. The header's column count comes from grid[0] only, so clamp
+        # each row to that width (a longer row would draw past the right margin)
+        # and pad shorter rows with empty no-data cells to keep borders aligned.
         pdf.set_font("Helvetica", "", 8)
         for r_idx, r_row in enumerate(grid):
             dep_label = dep_dates[r_idx] if r_idx < len(dep_dates) else ""
             pdf.cell(col_w, row_h, _pdf_safe(dep_label), border=1)
-            for cell in r_row:
+            for cell in r_row[:len(ret_dates)]:
                 cheap = cell.get("cheapest_cad")
                 chosen = cell.get("chosen", "")
                 chosen_cad = cell.get("chosen_cad")
@@ -271,6 +297,8 @@ def render_pdf(result: dict) -> bytes:
                     dur_s = f" {dur}" if dur else ""
                     label = f"CA${chosen_cad:,}{ns_mark} ({stops_s}st){dur_s}"
                 pdf.cell(col_w, row_h, _pdf_safe(label), border=1)
+            for _ in range(len(ret_dates) - len(r_row)):
+                pdf.cell(col_w, row_h, "-", border=1)
             pdf.ln()
 
         pdf.ln(4)

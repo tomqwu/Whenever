@@ -148,6 +148,14 @@ connection IATAs, travelpayouts `null` — no per-stop detail). `_build_cell` al
 `chosen_layovers` (the selected fare's layovers; `[]` when the nonstop line is chosen),
 which the best/summary/recommendation surface alongside `chosen_duration_min`.
 
+Cross-provider invariants: `stops` is always the **per-direction max** (a
+1-stop-each-way round trip is "1 stop" from every provider; `null` when the
+provider doesn't report transfer counts). All providers request/return **CAD**
+(the app is single-currency by design — every price field is `*_cad`). `book`
+must be an absolute `http(s)` URL: each provider validates its deep link's
+scheme and falls back to the Kayak link otherwise, and the frontend
+independently refuses to render a non-http(s) `book` as an anchor.
+
 Each price line is paired with **its own** stops/duration (no mixed itineraries):
 `duration_min` is the cheapest itinerary's round-trip time (pairs with
 `cheapest_cad` + `stops`), `nonstop_duration_min` is the nonstop itinerary's
@@ -217,7 +225,6 @@ the nonstop is "chosen"; otherwise the cheapest connection is chosen. Threshold 
 | `OLLAMA_HOST` | Ollama base URL (local or `https://ollama.com` for cloud) | `http://localhost:11434` |
 | `OLLAMA_MODEL` | model tag (local default `qwen3:8b`; cloud e.g. `gpt-oss:120b`). Tiers: small/fast `qwen3.5:4b`; balanced `qwen3:8b` (default); prosumer `qwen3:30b`; cloud `gpt-oss:120b`. | `qwen3:8b` |
 | `OLLAMA_API_KEY` | Bearer API key for Ollama cloud (`https://ollama.com/settings/keys`); leave unset for local Ollama | — |
-| `CURRENCY` | output currency | `cad` |
 | `DEMO_MODE` | Opt-in, clearly-labeled **SAMPLE-fare** mode for no-key exploration (#44). `1`/`true`/`yes` ⇒ every fare is a deterministic obviously-fake sample (carrier `DemoAir`, `source="demo"`); **no** real provider is called, `/api/health` reports `"demo": true`, `providers_configured()` is `["demo"]`, the UI shows a prominent persistent “DEMO DATA — NOT real prices” banner, and demo fares are **never** written to `FARE_CACHE_PATH`. **Never** a silent fallback — only on when explicitly set. | `` (off) |
 | `TRAVELPAYOUTS_TOKEN` | Travelpayouts API token | — |
 | `AMADEUS_CLIENT_ID` / `AMADEUS_CLIENT_SECRET` | Amadeus creds | — |
@@ -306,6 +313,11 @@ compact `"PEK 1h20m, NRT"` string (cheapest itinerary). One row per
 **Real-data guardrail:** export routes call `run_search` which calls `get_fare`.
 No fabricated prices appear in exported files. Web-only — there is no CLI export path.
 
+**CSV hardening:** every CSV field is neutralized against spreadsheet formula
+injection (CWE-1236) — a value starting with `=`, `+`, `-`, `@`, tab, or CR
+(e.g. a crafted city name or a hostile provider booking URL) is prefixed with a
+single quote so Excel/Sheets render it as text, never execute it.
+
 ## Country Seed Config
 
 `config/country_seeds.yaml` is a hand-maintained YAML file that maps lowercase country names
@@ -344,7 +356,7 @@ A lightweight in-memory per-IP sliding-window rate limiter (no new dependencies)
 - The prune → check → append sequence runs under a module-level `threading.Lock` (`_rate_lock`) so the count-and-record is atomic under a threaded WSGI server (two same-IP requests cannot both pass the limit check before either records).
 - If the count ≥ the bucket limit, returns `HTTP 429` with JSON `{"error": "rate limit exceeded, slow down"}` and a `Retry-After` header (seconds until the oldest timestamp ages out).
 - For `/api/search/stream`, the 429 is returned **before** any streaming begins (the decorator runs first).
-- Memory hygiene: pruning on every call keeps per-IP bucket lists bounded to at most `limit` entries.
+- Memory hygiene: pruning on every call keeps per-IP bucket lists bounded to at most `limit` entries, and once the state table exceeds ~1024 tracked `(ip, bucket)` keys each request also sweeps out keys whose whole window has expired — a long-lived public deployment stays bounded by *active* clients, not every IP ever seen.
 - Disable via `RATE_LIMIT_ENABLED=false` (or `0`/`no`) — useful when a reverse proxy already handles rate limiting, or in tests (the autouse `_reset_state` fixture defaults it off so all existing tests are unaffected).
 - Pairs with the existing quota guard (`MAX_SEARCH_CELLS`) — both remain active when rate limiting is enabled.
 

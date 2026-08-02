@@ -157,3 +157,32 @@ def test_resolve_airport_handles_error(monkeypatch):
     monkeypatch.setattr(appmod, "ollama_chat", boom)
     appmod.resolve_airport.cache_clear()
     assert appmod.resolve_airport("Nowhere") == ""
+
+
+def test_resolve_airport_failure_not_cached(monkeypatch):
+    """A transient model failure must NOT be cached: the next call for the same
+    city retries the model instead of serving "" for the process lifetime."""
+    def flaky(prompt, system=None, timeout=120):
+        raise RuntimeError("ollama down")
+
+    monkeypatch.setattr(appmod, "ollama_chat", flaky)
+    appmod.resolve_airport.cache_clear()
+    assert appmod.resolve_airport("Toronto") == ""
+
+    # Model recovers: the SAME city must re-query and resolve, not stay "".
+    monkeypatch.setattr(appmod, "ollama_chat", lambda *a, **k: '{"iata": "YYZ"}')
+    assert appmod.resolve_airport("Toronto") == "YYZ"
+
+
+def test_resolve_airport_success_is_cached(monkeypatch):
+    calls = []
+
+    def counting(prompt, system=None, timeout=120):
+        calls.append(1)
+        return '{"iata": "YYZ"}'
+
+    monkeypatch.setattr(appmod, "ollama_chat", counting)
+    appmod.resolve_airport.cache_clear()
+    assert appmod.resolve_airport("Toronto") == "YYZ"
+    assert appmod.resolve_airport("Toronto") == "YYZ"
+    assert len(calls) == 1

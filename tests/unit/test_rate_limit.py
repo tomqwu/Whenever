@@ -617,3 +617,67 @@ def test_api_bucket_zero_limit_returns_429_not_500(client, monkeypatch):
                     headers={"X-Forwarded-For": "61.0.0.1"})
     assert r.status_code == 429
     assert int(r.headers["Retry-After"]) == 60
+
+
+# ---------------------------------------------------------------------------
+# _rate_state sweep: bounded memory on long-lived deployments (codereview fix)
+# ---------------------------------------------------------------------------
+
+def test_rate_state_sweeps_expired_keys_when_large(client, monkeypatch):
+    """Past the sweep threshold, a request drops every OTHER key whose window
+    has fully expired — the table stays bounded by active clients, not by every
+    IP ever seen over the process lifetime."""
+    monkeypatch.setattr(appmod, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(appmod, "RATE_LIMIT_WINDOW", 60)
+    monkeypatch.setattr(appmod, "_RATE_STATE_SWEEP_THRESHOLD", 10)
+    appmod._rate_state.clear()
+
+    now = appmod._rate_time()
+    for i in range(50):  # 50 clients whose windows expired long ago
+        appmod._rate_state[(f"10.0.0.{i}", "api")] = [now - 10_000]
+
+    r = client.get("/api/suggest?q=Paris")
+    assert r.status_code == 200
+    # All 50 stale keys swept; only the requester's key remains.
+    assert len(appmod._rate_state) == 1
+    appmod._rate_state.clear()
+
+
+def test_rate_state_sweep_keeps_active_keys(client, monkeypatch):
+    """The sweep only drops fully-expired keys — clients still inside the
+    window keep their counts."""
+    monkeypatch.setattr(appmod, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(appmod, "RATE_LIMIT_WINDOW", 60)
+    monkeypatch.setattr(appmod, "_RATE_STATE_SWEEP_THRESHOLD", 10)
+    appmod._rate_state.clear()
+
+    now = appmod._rate_time()
+    for i in range(20):  # stale
+        appmod._rate_state[(f"10.0.0.{i}", "api")] = [now - 10_000]
+    for i in range(5):   # active (inside the window)
+        appmod._rate_state[(f"10.1.0.{i}", "api")] = [now - 1]
+
+    r = client.get("/api/suggest?q=Paris")
+    assert r.status_code == 200
+    remaining = set(appmod._rate_state)
+    assert {(f"10.1.0.{i}", "api") for i in range(5)} <= remaining  # active kept
+    assert not any(k[0].startswith("10.0.0.") for k in remaining)   # stale swept
+    assert len(remaining) == 6  # 5 active + the requester
+    appmod._rate_state.clear()
+
+
+def test_rate_state_no_sweep_below_threshold(client, monkeypatch):
+    """Below the threshold nothing is swept (no per-request O(n) walk)."""
+    monkeypatch.setattr(appmod, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(appmod, "RATE_LIMIT_WINDOW", 60)
+    monkeypatch.setattr(appmod, "_RATE_STATE_SWEEP_THRESHOLD", 1024)
+    appmod._rate_state.clear()
+
+    now = appmod._rate_time()
+    for i in range(5):
+        appmod._rate_state[(f"10.0.0.{i}", "api")] = [now - 10_000]
+
+    r = client.get("/api/suggest?q=Paris")
+    assert r.status_code == 200
+    assert len(appmod._rate_state) == 6  # 5 stale kept + requester
+    appmod._rate_state.clear()

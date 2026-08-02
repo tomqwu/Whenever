@@ -2847,3 +2847,94 @@ def test_google_first_in_provider_chain_constant(monkeypatch):
                         lambda *a: called.setdefault("n", a))
     appmod._PROVIDER_CHAIN[0][1]("YYZ", "PEK", "d", "r", 1, 0)
     assert called["n"] == ("YYZ", "PEK", "d", "r", 1, 0)
+
+
+# ---------------------------------------------------------------------------
+# travelpayouts stop semantics + currency pinning (codereview fixes)
+# ---------------------------------------------------------------------------
+
+def test_travelpayouts_stops_per_direction_max_not_sum(monkeypatch, fake_resp):
+    """1 stop out + 1 stop back must report stops=1 (per-direction max, matching
+    amadeus/kiwi/skyscanner), not stops=2 (the old sum)."""
+    monkeypatch.setattr(appmod, "TRAVELPAYOUTS_TOKEN", "tok")
+    data = [{"price": 1000, "transfers": 1, "return_transfers": 1, "airline": "AC"}]
+    monkeypatch.setattr(appmod.requests, "get",
+                        lambda *a, **k: fake_resp({"data": data}, status=200))
+    res = appmod.travelpayouts_fare("YYZ", "PVG", "2026-12-12", "2027-01-04", 2, 0)
+    assert res["stops"] == 1
+
+
+def test_travelpayouts_missing_transfers_stops_none(monkeypatch, fake_resp):
+    """Unknown transfer counts -> stops None (never a fabricated 0, which would
+    render as nonstop while is_ns simultaneously refused to classify it so)."""
+    monkeypatch.setattr(appmod, "TRAVELPAYOUTS_TOKEN", "tok")
+    data = [{"price": 1000, "airline": "AC"}]
+    monkeypatch.setattr(appmod.requests, "get",
+                        lambda *a, **k: fake_resp({"data": data}, status=200))
+    res = appmod.travelpayouts_fare("YYZ", "PVG", "2026-12-12", "2027-01-04", 2, 0)
+    assert res["stops"] is None
+    assert res["cheapest_cad"] == 2000
+    assert res["nonstop_cad"] is None  # unknown transfers are never "nonstop"
+
+
+def test_travelpayouts_one_sided_transfers_uses_known_side(monkeypatch, fake_resp):
+    monkeypatch.setattr(appmod, "TRAVELPAYOUTS_TOKEN", "tok")
+    data = [{"price": 1000, "transfers": 2}]
+    monkeypatch.setattr(appmod.requests, "get",
+                        lambda *a, **k: fake_resp({"data": data}, status=200))
+    res = appmod.travelpayouts_fare("YYZ", "PVG", "2026-12-12", "2027-01-04", 2, 0)
+    assert res["stops"] == 2
+
+
+def test_travelpayouts_unparseable_transfers_stops_none(monkeypatch, fake_resp):
+    """Non-numeric transfer values -> stops None rather than a crash (is_ns is
+    equally defensive: a junk entry is simply never classified nonstop)."""
+    monkeypatch.setattr(appmod, "TRAVELPAYOUTS_TOKEN", "tok")
+    data = [{"price": 1000, "transfers": "many", "return_transfers": 0}]
+    monkeypatch.setattr(appmod.requests, "get",
+                        lambda *a, **k: fake_resp({"data": data}, status=200))
+    res = appmod.travelpayouts_fare("YYZ", "PVG", "2026-12-12", "2027-01-04", 2, 0)
+    assert res["stops"] is None
+    assert res["nonstop_cad"] is None
+
+
+def test_travelpayouts_always_requests_cad(monkeypatch, fake_resp):
+    """The request currency is pinned to CAD: every fare field is *_cad and every
+    other provider hardcodes CAD, so a configurable currency here would rank and
+    label foreign-currency totals as CAD."""
+    monkeypatch.setattr(appmod, "TRAVELPAYOUTS_TOKEN", "tok")
+    seen = {}
+
+    def fake_get(url, params=None, **k):
+        seen.update(params or {})
+        return fake_resp({"data": []}, status=200)
+
+    monkeypatch.setattr(appmod.requests, "get", fake_get)
+    appmod.travelpayouts_fare("YYZ", "PVG", "2026-12-12", "2027-01-04", 2, 0)
+    assert seen["currency"] == "cad"
+
+
+# ---------------------------------------------------------------------------
+# kiwi booking-link scheme guard (codereview fix)
+# ---------------------------------------------------------------------------
+
+def test_kiwi_rejects_non_http_deep_link(monkeypatch, fake_resp):
+    """A javascript:/data: deep_link from a hostile response must never become
+    the booking URL; book=None falls back to the kayak link in _build_cell."""
+    monkeypatch.setattr(appmod, "KIWI_API_KEY", "k")
+    itin = _kiwi_itinerary(700, [0, 1])
+    itin["deep_link"] = "javascript:alert(document.cookie)"
+    monkeypatch.setattr(appmod.requests, "get",
+                        lambda *a, **k: fake_resp({"data": [itin]}, status=200))
+    res = appmod.kiwi_fare("YYZ", "PVG", "2026-12-12", "2027-01-04", 2, 0)
+    assert res["book"] is None
+
+
+def test_kiwi_rejects_non_string_deep_link(monkeypatch, fake_resp):
+    monkeypatch.setattr(appmod, "KIWI_API_KEY", "k")
+    itin = _kiwi_itinerary(700, [0, 1])
+    itin["deep_link"] = {"url": "https://kiwi.com"}
+    monkeypatch.setattr(appmod.requests, "get",
+                        lambda *a, **k: fake_resp({"data": [itin]}, status=200))
+    res = appmod.kiwi_fare("YYZ", "PVG", "2026-12-12", "2027-01-04", 2, 0)
+    assert res["book"] is None

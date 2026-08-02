@@ -257,7 +257,6 @@ def _sky_log(msg):
 PROVIDER_RETRIES = int(os.environ.get("PROVIDER_RETRIES", "2"))
 PROVIDER_BACKOFF = float(os.environ.get("PROVIDER_BACKOFF", "0.5"))
 PROVIDER_BACKOFF_MAX = float(os.environ.get("PROVIDER_BACKOFF_MAX", "4"))
-CURRENCY = os.environ.get("CURRENCY", "cad").lower()
 # ----------------------------- demo / sample mode (#44) -----------------------------
 # Opt-in, clearly-labeled SAMPLE-fare mode for no-key exploration. Default OFF.
 # When ON, EVERY fare is a deterministic, obviously-fake sample tagged
@@ -316,6 +315,13 @@ TRUST_PROXY: bool = os.environ.get("TRUST_PROXY", "").lower() in ("1", "true", "
 # Module-level sliding-window state: (client_ip, bucket_name) -> [timestamp, ...]
 _rate_state: dict = {}
 
+# Above this many tracked (ip, bucket) keys, each request also sweeps out keys
+# whose whole window has expired. Without a sweep the dict grows by one entry
+# per distinct client IP for the process lifetime (each key is only ever pruned
+# when that same key makes another request) — unbounded memory on a long-lived
+# public deployment.
+_RATE_STATE_SWEEP_THRESHOLD = 1024
+
 # Guards the prune -> check -> append sequence so the count-and-record is atomic
 # under a threaded WSGI server (two same-IP requests can't both pass the limit
 # check before either appends).
@@ -371,6 +377,15 @@ def rate_limited(bucket: str, limit_fn):
                 # Prune timestamps outside the sliding window
                 ts_list = _rate_state.get(key, [])
                 ts_list = [t for t in ts_list if now - t < window]
+
+                # Opportunistic sweep: once the table is large, drop every OTHER
+                # key whose window has fully expired, bounding the state to
+                # (active clients + threshold) instead of every IP ever seen.
+                if len(_rate_state) > _RATE_STATE_SWEEP_THRESHOLD:
+                    dead = [k for k, ts in _rate_state.items()
+                            if k != key and all(now - t >= window for t in ts)]
+                    for k in dead:
+                        del _rate_state[k]
 
                 if len(ts_list) >= limit:
                     # Compute seconds until the oldest timestamp ages out.
@@ -639,15 +654,31 @@ def top_cities(country, n=6):
     return out[:n]
 
 @lru_cache(maxsize=256)
-def resolve_airport(city):
-    """City name -> IATA via the model (cached)."""
+def _resolve_airport_llm(city):
+    """City name -> IATA via the model. Raises on model failure.
+
+    The try/except lives in resolve_airport, OUTSIDE this cached function:
+    lru_cache never caches a raising call, so a transient Ollama outage or
+    timeout is retried on the next request instead of pinning "" for that
+    city for the process lifetime.
+    """
     prompt = (f'Give ONLY the primary international airport IATA code for "{city}". '
               f'Return JSON like {{"iata":"XXX"}}.')
+    d = extract_json(ollama_chat(prompt))
+    return str(d.get("iata", "")).strip().upper()[:3]
+
+
+def resolve_airport(city):
+    """City name -> IATA via the model (successes cached, failures retried)."""
     try:
-        d = extract_json(ollama_chat(prompt))
-        return str(d.get("iata", "")).strip().upper()[:3]
+        return _resolve_airport_llm(city)
     except Exception:
         return ""
+
+
+# Tests (and any cache-busting caller) clear the underlying LLM cache through
+# the public name, same as before the failure-retry split.
+resolve_airport.cache_clear = _resolve_airport_llm.cache_clear
 
 # --------------------------- fares --------------------------------
 _ISO_DURATION_RE = re.compile(r"^PT(?:(\d+)H)?(?:(\d+)M)?$")
@@ -911,7 +942,10 @@ def travelpayouts_fare(origin, dest, dep, ret, adults, children):
     params = {
         "origin": origin, "destination": dest,
         "departure_at": dep, "return_at": ret,
-        "currency": CURRENCY, "sorting": "price", "direct": "false",
+        # CAD always: every provider hardcodes CAD and every fare field is *_cad.
+        # A configurable currency here would rank/label foreign-currency totals
+        # as CAD (and cache them), so the app is single-currency by design.
+        "currency": "cad", "sorting": "price", "direct": "false",
         "limit": 30, "one_way": "false", "token": TRAVELPAYOUTS_TOKEN,
     }
     r = _request_with_retry("GET", "https://api.travelpayouts.com/aviasales/v3/prices_for_dates",
@@ -925,7 +959,25 @@ def travelpayouts_fare(origin, dest, dep, ret, adults, children):
     def total(o):
         return float(o["price"]) * pax
     def is_ns(o):
-        return int(o.get("transfers", 9)) == 0 and int(o.get("return_transfers", 9)) == 0
+        # Junk transfer values -> "not nonstop" (conservative), matching
+        # stops_of's None: a malformed entry must not crash the whole provider.
+        try:
+            return int(o.get("transfers", 9)) == 0 and int(o.get("return_transfers", 9)) == 0
+        except (TypeError, ValueError):
+            return False
+    def stops_of(o):
+        # Per-direction MAX, matching every other round-trip provider (amadeus,
+        # kiwi, skyscanner all report max(outbound, return)); summing directions
+        # would show "2 stops" for a 1-stop-each-way trip only when travelpayouts
+        # served it. Unknown transfer counts -> None (never fabricate 0, which
+        # would render as nonstop while is_ns simultaneously refuses to).
+        t, rt = o.get("transfers"), o.get("return_transfers")
+        if t is None and rt is None:
+            return None
+        try:
+            return max(int(t or 0), int(rt or 0))
+        except (TypeError, ValueError):
+            return None
     cheapest = min(data, key=lambda o: float(o["price"]))
     nonstops = [o for o in data if is_ns(o)]
     ns = min(nonstops, key=lambda o: float(o["price"])) if nonstops else None
@@ -946,7 +998,7 @@ def travelpayouts_fare(origin, dest, dep, ret, adults, children):
 
     return {
         "cheapest_cad": round(total(cheapest)),
-        "stops": int(cheapest.get("transfers", 0)) + int(cheapest.get("return_transfers", 0)),
+        "stops": stops_of(cheapest),
         "nonstop_cad": round(total(ns)) if ns else None,
         "source": "travelpayouts",
         "book": book,
@@ -1102,12 +1154,19 @@ def kiwi_fare(origin, dest, dep, ret, adults, children):
     nonstops = [p for p in parsed if p[2]]
     ns = min(nonstops, key=lambda x: x[0]) if nonstops else None
 
+    # Same scheme guard as skyscanner/travelpayouts: only an http(s) deep link
+    # is a usable booking URL. Anything else (javascript:, data:, relative junk)
+    # from a hostile/compromised response must never reach the UI's href; None
+    # falls back to the kayak link in _build_cell.
+    deep_link = cheapest[3]
+    book = deep_link if isinstance(deep_link, str) and deep_link.startswith("http") else None
+
     return {
         "cheapest_cad": cheapest[0],
         "stops": cheapest[1],
         "nonstop_cad": ns[0] if ns else None,
         "source": "kiwi",
-        "book": cheapest[3],
+        "book": book,
         "duration_min": cheapest[4],
         "nonstop_duration_min": ns[4] if ns else None,
         "airlines": _kiwi_airlines(cheapest[5]),
@@ -2003,9 +2062,17 @@ def health():
 @app.route("/api/top-cities", methods=["POST"])
 @rate_limited("api", lambda: API_RATE_PER_MIN)
 def api_top_cities():
-    body = request.get_json(force=True)
-    country = (body.get("country") or "").strip()
-    n = int(body.get("n", 6))
+    body = _json_object_body()
+    if body is None:
+        return jsonify({"error": "country required"}), 400
+    country = body.get("country")
+    if country is not None and not isinstance(country, str):
+        return jsonify({"error": "country must be a string"}), 400
+    country = (country or "").strip()
+    try:
+        n = int(body.get("n", 6))
+    except (TypeError, ValueError):
+        return jsonify({"error": "n must be numeric"}), 400
     if not country:
         return jsonify({"error": "country required"}), 400
     try:
@@ -2028,8 +2095,13 @@ def api_suggest():
 @app.route("/api/resolve", methods=["POST"])
 @rate_limited("api", lambda: API_RATE_PER_MIN)
 def api_resolve():
-    body = request.get_json(force=True)
-    city = (body.get("city") or "").strip()
+    body = _json_object_body()
+    if body is None:
+        return jsonify({"error": "city required"}), 400
+    city = body.get("city")
+    if city is not None and not isinstance(city, str):
+        return jsonify({"error": "city must be a string"}), 400
+    city = (city or "").strip()
     code = resolve_airport(city) if city else ""
     return jsonify({"iata": code})
 
@@ -2197,32 +2269,86 @@ def _span(v, default=4):
     return max(1, min(n, MAX_DATE_SPAN))
 
 
+def _json_object_body():
+    """The request's JSON body as a dict, or None when it isn't a JSON object.
+
+    A client can POST valid JSON that is not an object (``null``, ``[]``, a bare
+    string/number) or no JSON at all; ``body.get(...)`` on those raises
+    AttributeError -> 500 where the documented contract is a 400. Every JSON
+    route parses through this so the malformed-body reply is a uniform 400.
+    """
+    b = request.get_json(force=True, silent=True)
+    return b if isinstance(b, dict) else None
+
+
 def _search_args_from_body(b: dict):
     """Parse a request body dict into run_search keyword arguments.
 
     Returns a dict of kwargs suitable for ``run_search(**args)``, or None if
-    the body is invalid (missing origin, destinations, or dates — same
-    conditions as the existing 400 guard in api_search).
+    the body is invalid — missing origin/destinations/dates (the original 400
+    guard in api_search) or malformed field types (non-string origin,
+    destinations entries that aren't objects with a string iata, non-list
+    date arrays / child_ages, non-numeric adults/families/threshold). Type
+    errors return None (-> 400) rather than raising (-> 500): the docs/API.md
+    contract is 400 for missing/empty/malformed input.
 
     This is the single authoritative parsing path shared by api_search,
-    /api/export/csv, and /api/export/pdf.
+    /api/search/stream, /api/export/csv, and /api/export/pdf.
     """
-    origin = (b.get("origin") or "").upper()[:3]
-    dests = b.get("destinations") or []
-    adults = int(b.get("adults", 2))
-    child_ages = [int(a) for a in (b.get("child_ages") or [])]
+    origin = b.get("origin")
+    if origin is not None and not isinstance(origin, str):
+        return None
+    origin = (origin or "").upper()[:3]
+
+    # destinations: every entry must be an object with a string iata — anything
+    # else (e.g. ["PVG"]) would crash dest.get(...) deep inside run_search, on
+    # the stream route AFTER the 200 header is already sent.
+    raw_dests = b.get("destinations") or []
+    if not isinstance(raw_dests, list):
+        return None
+    dests = []
+    for d in raw_dests:
+        if not isinstance(d, dict) or not isinstance(d.get("iata"), str):
+            return None
+        city = d.get("city")
+        dests.append({"city": str(city) if city is not None else None,
+                      "iata": d["iata"]})
+
+    try:
+        adults = int(b.get("adults", 2))
+        families = int(b.get("families", 1))
+        threshold_pct = float(b.get("nonstop_threshold", 25))
+    except (TypeError, ValueError):
+        return None
+
+    # child_ages: must be a list when present (a bare string like "11" would
+    # otherwise iterate per character into ages [1, 1] — silently wrong pax).
+    raw_ages = b.get("child_ages")
+    if raw_ages is not None and not isinstance(raw_ages, list):
+        return None
+    try:
+        child_ages = [int(a) for a in (raw_ages or [])]
+    except (TypeError, ValueError):
+        return None
+
     # Span is only consulted on the FALLBACK path (when explicit dep_dates/
     # ret_dates are not supplied). When explicit date arrays are present, the
     # span fields are unused and must NOT be parsed at all, so a stale/garbage
     # span (e.g. dep_span="abc") is ignored rather than raising a 500.
-    dep_dates = b.get("dep_dates")
-    if not dep_dates:
-        dep_dates = date_range(b.get("dep_start", ""), _span(b.get("dep_span", 4)))
-    ret_dates = b.get("ret_dates")
-    if not ret_dates:
-        ret_dates = date_range(b.get("ret_start", ""), _span(b.get("ret_span", 4)))
-    threshold_pct = float(b.get("nonstop_threshold", 25))
-    families = int(b.get("families", 1))
+    # Explicit date arrays must BE arrays of strings (a bare "2026-12-12" would
+    # iterate per character into 10 one-char "dates" = 10 wasted cells).
+    def _dates(explicit, start_key, span_key):
+        if explicit:
+            if not isinstance(explicit, list) or not all(isinstance(x, str) for x in explicit):
+                return None
+            return explicit
+        return date_range(b.get(start_key, ""), _span(b.get(span_key, 4)))
+
+    dep_dates = _dates(b.get("dep_dates"), "dep_start", "dep_span")
+    ret_dates = _dates(b.get("ret_dates"), "ret_start", "ret_span")
+    if dep_dates is None or ret_dates is None:
+        return None
+
     # Opt-in cross-provider comparison (#43). Default False: ordered fallback,
     # one provider call per cell. True multiplies calls by configured-provider
     # count, so it must be explicitly requested.
@@ -2266,8 +2392,8 @@ def _check_cell_cap(dests, dep_dates, ret_dates):
 @app.route("/api/search", methods=["POST"])
 @rate_limited("search", lambda: SEARCH_RATE_PER_MIN)
 def api_search():
-    b = request.get_json(force=True)
-    args = _search_args_from_body(b)
+    b = _json_object_body()
+    args = _search_args_from_body(b) if b is not None else None
     if args is None:
         return jsonify(_SEARCH_ARGS_400), 400
     cap_err = _check_cell_cap(args["dests"], args["dep_dates"], args["ret_dates"])
@@ -2290,8 +2416,8 @@ def api_search_stream():
 
     If the body is invalid, returns 400 JSON (not streamed).
     """
-    b = request.get_json(force=True)
-    args = _search_args_from_body(b)
+    b = _json_object_body()
+    args = _search_args_from_body(b) if b is not None else None
     if args is None:
         return jsonify(_SEARCH_ARGS_400), 400
     cap_err = _check_cell_cap(args["dests"], args["dep_dates"], args["ret_dates"])
@@ -2359,11 +2485,21 @@ def api_search_stream():
         workers = max(1, SEARCH_CONCURRENCY)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {pool.submit(_fetch, t): t for t in tasks}
-            for fut in concurrent.futures.as_completed(futures):
-                di, cell = fut.result()
-                cells_by_dest[di].append(cell)
-                line = {"type": "cell", "dest_index": di, **cell}
-                yield json.dumps(line) + "\n"
+            try:
+                for fut in concurrent.futures.as_completed(futures):
+                    di, cell = fut.result()
+                    cells_by_dest[di].append(cell)
+                    line = {"type": "cell", "dest_index": di, **cell}
+                    yield json.dumps(line) + "\n"
+            finally:
+                # A client disconnect closes this generator at the yield above
+                # (GeneratorExit). Cancel every not-yet-started cell so an
+                # abandoned stream stops burning provider quota/money; the few
+                # already-running calls finish within their own timeouts and the
+                # pool's shutdown then only waits on those. On a completed
+                # stream every future is done and cancel() is a no-op.
+                for f in futures:
+                    f.cancel()
 
         # --- recommendation line ---
         # Reconstruct `results` in dest order (same shape as run_search output)
@@ -2411,8 +2547,8 @@ def api_search_stream():
 @app.route("/api/export/csv", methods=["POST"])
 @rate_limited("search", lambda: SEARCH_RATE_PER_MIN)
 def api_export_csv():
-    b = request.get_json(force=True)
-    args = _search_args_from_body(b)
+    b = _json_object_body()
+    args = _search_args_from_body(b) if b is not None else None
     if args is None:
         return jsonify(_SEARCH_ARGS_400), 400
     cap_err = _check_cell_cap(args["dests"], args["dep_dates"], args["ret_dates"])
@@ -2431,8 +2567,8 @@ def api_export_csv():
 @app.route("/api/export/pdf", methods=["POST"])
 @rate_limited("search", lambda: SEARCH_RATE_PER_MIN)
 def api_export_pdf():
-    b = request.get_json(force=True)
-    args = _search_args_from_body(b)
+    b = _json_object_body()
+    args = _search_args_from_body(b) if b is not None else None
     if args is None:
         return jsonify(_SEARCH_ARGS_400), 400
     cap_err = _check_cell_cap(args["dests"], args["dep_dates"], args["ret_dates"])
