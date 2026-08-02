@@ -401,3 +401,128 @@ def test_export_pdf_accepts_under_cap(client, monkeypatch):
     r = client.post("/api/export/pdf", json=_EXPORT_PAYLOAD)
     assert r.status_code == 200
     assert r.content_type == "application/pdf"
+
+
+# ---------------------------------------------------------------------------
+# Malformed-body hardening: docs/API.md documents 400 for missing/empty/
+# MALFORMED input on every JSON route. None of these payloads may 500 (the
+# old behavior: int()/AttributeError raised inside the handler) or silently
+# mangle input (child_ages "11" iterating per character into ages [1, 1]).
+# ---------------------------------------------------------------------------
+
+_VALID_SEARCH_BODY = {
+    "origin": "YYZ",
+    "destinations": [{"city": "Shanghai", "iata": "PVG"}],
+    "dep_dates": ["2026-12-12"], "ret_dates": ["2027-01-04"],
+}
+
+
+def _search_with(client, **overrides):
+    body = dict(_VALID_SEARCH_BODY, **overrides)
+    return client.post("/api/search", json=body)
+
+
+def test_search_non_object_json_bodies_return_400(client):
+    """A body of null / [] / "str" / 5 is valid JSON but not an object -> 400."""
+    for raw in (b"null", b"[]", b'"str"', b"5"):
+        r = client.post("/api/search", data=raw, content_type="application/json")
+        assert r.status_code == 400, raw
+
+
+def test_search_non_numeric_adults_returns_400(client):
+    assert _search_with(client, adults="two").status_code == 400
+
+
+def test_search_non_numeric_families_returns_400(client):
+    assert _search_with(client, families="lots").status_code == 400
+
+
+def test_search_non_numeric_threshold_returns_400(client):
+    assert _search_with(client, nonstop_threshold="high").status_code == 400
+
+
+def test_search_child_ages_string_returns_400(client):
+    """child_ages "11" must be rejected, not iterated per character into [1, 1]."""
+    assert _search_with(client, child_ages="11").status_code == 400
+
+
+def test_search_child_ages_non_numeric_entry_returns_400(client):
+    assert _search_with(client, child_ages=["x"]).status_code == 400
+
+
+def test_search_destinations_of_bare_strings_returns_400(client):
+    """destinations ["PVG"] used to pass validation then crash dest.get() deep
+    inside run_search (on the stream route: AFTER the 200 header was sent)."""
+    assert _search_with(client, destinations=["PVG"]).status_code == 400
+
+
+def test_search_destination_non_string_iata_returns_400(client):
+    assert _search_with(client, destinations=[{"city": "X", "iata": 123}]).status_code == 400
+
+
+def test_search_non_string_origin_returns_400(client):
+    assert _search_with(client, origin=123).status_code == 400
+
+
+def test_search_dep_dates_bare_string_returns_400(client):
+    """dep_dates "2026-12-12" would iterate per character into 10 junk cells."""
+    assert _search_with(client, dep_dates="2026-12-12").status_code == 400
+
+
+def test_search_destinations_non_list_returns_400(client):
+    assert _search_with(client, destinations="PVG").status_code == 400
+
+
+def test_search_valid_body_still_succeeds_after_hardening(client, monkeypatch):
+    monkeypatch.setattr(appmod, "get_fare", lambda *a, **k: _FAKE_FARE)
+    monkeypatch.setattr(appmod, "build_recommendation", lambda *a, **k: "rec")
+    r = _search_with(client)
+    assert r.status_code == 200
+    assert r.get_json()["results"][0]["iata"] == "PVG"
+
+
+def test_stream_malformed_destinations_return_400_not_midstream_crash(client):
+    r = client.post("/api/search/stream", json=dict(_VALID_SEARCH_BODY, destinations=["PVG"]))
+    assert r.status_code == 400
+
+
+def test_stream_non_object_body_returns_400(client):
+    r = client.post("/api/search/stream", data=b"[]", content_type="application/json")
+    assert r.status_code == 400
+
+
+def test_export_routes_non_object_body_returns_400(client):
+    for route in ("/api/export/csv", "/api/export/pdf"):
+        r = client.post(route, data=b"null", content_type="application/json")
+        assert r.status_code == 400, route
+
+
+def test_export_routes_malformed_adults_return_400(client):
+    for route in ("/api/export/csv", "/api/export/pdf"):
+        r = client.post(route, json=dict(_VALID_SEARCH_BODY, adults=[2]))
+        assert r.status_code == 400, route
+
+
+def test_top_cities_non_object_body_returns_400(client):
+    r = client.post("/api/top-cities", data=b'"China"', content_type="application/json")
+    assert r.status_code == 400
+
+
+def test_top_cities_non_numeric_n_returns_400(client):
+    r = client.post("/api/top-cities", json={"country": "China", "n": "six"})
+    assert r.status_code == 400
+
+
+def test_top_cities_non_string_country_returns_400(client):
+    r = client.post("/api/top-cities", json={"country": ["China"]})
+    assert r.status_code == 400
+
+
+def test_resolve_non_object_body_returns_400(client):
+    r = client.post("/api/resolve", data=b"[]", content_type="application/json")
+    assert r.status_code == 400
+
+
+def test_resolve_non_string_city_returns_400(client):
+    r = client.post("/api/resolve", json={"city": {"name": "Toronto"}})
+    assert r.status_code == 400

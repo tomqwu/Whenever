@@ -217,6 +217,7 @@ let CITIES = [];   // [{city,iata,on}]
 let LAST = null;
 let LAST_PAYLOAD = null;  // last submitted search payload, used by export buttons
 let SHARE_SNAPSHOT = null;  // immutable share state captured at search start, written to the URL hash on `done`
+let CURRENT_STREAM = null;  // AbortController of the in-flight stream search (null when idle)
 
 function fmtDate(iso){
   const d = new Date(iso+'T00:00:00');
@@ -607,7 +608,14 @@ function _cellHtml(c, thr) {
   // Demo/sample cell (#44): a small inline tag so even an individual cell is
   // unmistakably labeled as a sample, never a real fare.
   const demoTag = (c.source === 'demo') ? '<span class="demo-tag">demo</span>' : '';
-  let inner = '<a class="price" href="' + escapeHtml(c.book) + '" target="_blank" rel="noopener">' + money(c.cheapest_cad) + '</a>' + demoTag +
+  // Scheme guard (defense-in-depth alongside the providers' own link checks):
+  // escapeHtml stops attribute breakout but not a javascript:/data: scheme, so
+  // only render an http(s) booking URL as a link; anything else shows the
+  // price as plain text.
+  const bookOk = (typeof c.book === 'string' && /^https?:\/\//i.test(c.book));
+  let inner = (bookOk
+      ? '<a class="price" href="' + escapeHtml(c.book) + '" target="_blank" rel="noopener">' + money(c.cheapest_cad) + '</a>'
+      : '<span class="price">' + money(c.cheapest_cad) + '</span>') + demoTag +
     '<div class="stops">' + stopsDur + '</div>' +
     (layTxt ? '<div class="layover">' + layTxt + '</div>' : '');
   if (c.nonstop_cad) {
@@ -638,7 +646,10 @@ function addEmptyState(di) {
 
 const CONFIRM_CELLS = 40;  // soft threshold: show a confirm() dialog above this cell count
 
-$('#run').onclick = async () => {
+// Named (not just the click handler) so restoreFromHash can start a search even
+// while a previous stream has #run disabled: a share link opened mid-stream must
+// take over, not be silently dropped by a click on a disabled button.
+async function runSearch() {
   const dests = CITIES.filter(c => c.on).map(c => ({ city: c.city, iata: c.iata }));
   if (!dests.length) { alert('Pick at least one destination city (use "Get top cities").'); return; }
   const depSpan = parseInt($('#depSpan').value) || 2;
@@ -683,6 +694,13 @@ $('#run').onclick = async () => {
     nonstop_threshold: parseFloat($('#thresh').value) || 25,
     compare_providers: $('#compareProviders').checked,
   };
+  // Take over from any in-flight stream: abort it so its events stop, its
+  // queued backend work is cancelled, and its `done` handler can never
+  // overwrite this search's results or URL hash. All of the old stream's
+  // handlers check `ctrl === CURRENT_STREAM` before touching shared UI state.
+  if (CURRENT_STREAM) CURRENT_STREAM.abort();
+  const ctrl = new AbortController();
+  CURRENT_STREAM = ctrl;
   // Clear any stale export state: a new search invalidates the previous result.
   // LAST_PAYLOAD/export buttons are only re-armed on the `done` event below, so
   // if this search 400s/aborts/throws the buttons stay disabled.
@@ -708,6 +726,7 @@ $('#run').onclick = async () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: ctrl.signal,
     });
 
     // Non-ok or JSON error (400)
@@ -723,6 +742,10 @@ $('#run').onclick = async () => {
     let buf = '';
 
     function handleLine(line) {
+      // Stale-stream guard: once a newer search (or a share-link restore) has
+      // taken over, this stream's remaining buffered events must not touch the
+      // DOM — the skeleton was rebuilt and data-k cell keys can collide.
+      if (ctrl !== CURRENT_STREAM) return;
       line = line.trim();
       if (!line) return;
       let evt;
@@ -808,11 +831,18 @@ $('#run').onclick = async () => {
                     const dur = (lo && lo.duration_min != null) ? fmtDuration(lo.duration_min) : '';
                     return dur ? iata + ' (' + dur + ')' : iata;
                   }).join(', ') : '';
-              metaEl.textContent = (air ? air + ' · ' : '') +
-                fmtDate(evt.dep) + ' → ' + fmtDate(evt.ret) + ' · ' +
-                (evt.chosen_stops === 0 ? 'nonstop' : evt.chosen_stops + ' stop(s)') +
-                (evt.chosen_duration_min != null ? ' · ' + fmtDuration(evt.chosen_duration_min) : '') +
-                (lay ? ' · ' + lay : '');
+              // chosen_stops can be null on a priced fare (provider shape drift
+              // — the grid-cell renderer guards the same case), so omit the
+              // stops segment rather than rendering a literal "null stop(s)".
+              const stopsSeg = evt.chosen_stops === 0 ? 'nonstop'
+                : (evt.chosen_stops != null ? evt.chosen_stops + ' stop(s)' : '');
+              metaEl.textContent = [
+                air,
+                fmtDate(evt.dep) + ' → ' + fmtDate(evt.ret),
+                stopsSeg,
+                (evt.chosen_duration_min != null ? fmtDuration(evt.chosen_duration_min) : ''),
+                lay,
+              ].filter(Boolean).join(' · ');
             }
             if (groupEl) groupEl.textContent = money(evt.chosen_cad * fams);
           }
@@ -910,17 +940,26 @@ $('#run').onclick = async () => {
       handleLine(buf);
     }
   } catch (e) {
-    alert('Search failed: ' + e);
+    // An aborted stream (superseded by a newer search) is not a failure —
+    // the takeover search owns the UI now, so stay silent.
+    if (!ctrl.signal.aborted) alert('Search failed: ' + e);
   } finally {
-    $('#run').disabled = false;
-    $('#runHint').textContent = '';
-    // Reset the progress bar on ALL exit paths (success, error, or a 400
-    // validation failure that took the early return). On success the `done`
-    // handler runs its own 100%→0% fade, so only reset here when the stream
-    // did NOT finish cleanly — otherwise we'd clobber that animation.
-    if (!succeeded) $('#prog').style.width = '0%';
+    // Only the CURRENT stream may reset shared UI state: a superseded stream
+    // re-enabling #run (or zeroing the progress bar) would stomp the takeover
+    // search that is still running.
+    if (ctrl === CURRENT_STREAM) {
+      CURRENT_STREAM = null;
+      $('#run').disabled = false;
+      $('#runHint').textContent = '';
+      // Reset the progress bar on ALL exit paths (success, error, or a 400
+      // validation failure that took the early return). On success the `done`
+      // handler runs its own 100%→0% fade, so only reset here when the stream
+      // did NOT finish cleanly — otherwise we'd clobber that animation.
+      if (!succeeded) $('#prog').style.width = '0%';
+    }
   }
-};
+}
+$('#run').onclick = () => { runSearch(); };
 
 function render(data){
   const thr = 1 + (parseFloat($('#thresh').value)||25)/100;
@@ -937,7 +976,7 @@ function render(data){
     const bLay = b ? fmtLayovers(b.chosen_layovers) : '';
     card.innerHTML = `<div class="city">${escapeHtml(r.city)} <small>(${escapeHtml(r.iata)})</small></div>`+
       `<div class="price">${b?money(b.chosen_cad):'—'}</div>`+
-      `<div class="meta">${b?(bAir?bAir+' · ':'')+escapeHtml(fmtDate(b.dep))+' → '+escapeHtml(fmtDate(b.ret))+' · '+(b.chosen_stops===0?'nonstop':b.chosen_stops+' stop(s)')+(b.chosen_duration_min!=null?' · '+fmtDuration(b.chosen_duration_min):'')+(bLay?' · '+bLay:''):'no fares'}</div>`+
+      `<div class="meta">${b?[bAir,escapeHtml(fmtDate(b.dep))+' → '+escapeHtml(fmtDate(b.ret)),(b.chosen_stops===0?'nonstop':(b.chosen_stops!=null?b.chosen_stops+' stop(s)':'')),(b.chosen_duration_min!=null?fmtDuration(b.chosen_duration_min):''),bLay].filter(Boolean).join(' · '):'no fares'}</div>`+
       `<div class="meta">group ×${fams}: ${b?money(b.chosen_cad*fams):'—'}</div>`;
     sum.appendChild(card);
   });
@@ -1289,8 +1328,13 @@ function restoreFromHash() {
       // origin (depCode), at least one valid city, and both start dates. If any
       // is missing/invalid we leave the partially-prefilled form for the user
       // to complete and run manually, rather than searching page defaults.
+      // Call runSearch() directly, NOT $('#run').click(): while a stream is in
+      // flight #run is disabled and a click on a disabled button is a silent
+      // no-op — the shared link would be dropped and, worse, the old search's
+      // `done` handler would then rewrite the URL hash back to the old state.
+      // runSearch() aborts the in-flight stream and takes over.
       if (depCode !== undefined && depStart !== undefined && retStart !== undefined) {
-        $('#run').click();
+        runSearch();
       }
     }
   }
